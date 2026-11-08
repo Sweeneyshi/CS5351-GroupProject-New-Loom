@@ -138,6 +138,15 @@ pub fn write_native_request(
     project_root: &str,
     input: NativeRequestInput,
 ) -> StateResult<StoredRequest> {
+    crate::lifecycle::with_lifecycle_lock(project_root, || {
+        write_native_request_inner(project_root, input)
+    })
+}
+
+fn write_native_request_inner(
+    project_root: &str,
+    input: NativeRequestInput,
+) -> StateResult<StoredRequest> {
     validate_request_id(&input.request_id)?;
     let config = initialize_project(project_root)?;
     let project_paths = crate::paths::project_paths(project_root)?;
