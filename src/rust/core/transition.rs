@@ -32,6 +32,29 @@ pub trait TransitionStore {
         project_root: &str,
         diagnostic: &TransitionDiagnostic,
     ) -> LoomResult<()>;
+    /// Commit a delivery index and its project-status projection as one
+    /// lifecycle mutation. File-backed stores override this with the
+    /// lifecycle coordinator; in-memory stores can use the default sequence.
+    fn commit_delivery_state(
+        &self,
+        project_root: &str,
+        delivery: &DeliveryIndex,
+        status: &mut ProjectStatus,
+    ) -> LoomResult<()> {
+        self.save_delivery_index(project_root, delivery)?;
+        apply_delivery_index(status, delivery);
+        self.save_status(project_root, status)
+    }
+    fn commit_operation_lease(
+        &self,
+        project_root: &str,
+        delivery_id: &str,
+        lease: &OperationLease,
+        expected_revision: u64,
+    ) -> LoomResult<u64> {
+        self.write_operation_lease(project_root, delivery_id, lease)?;
+        Ok(expected_revision)
+    }
     fn now_millis(&self) -> u128;
     fn now_string(&self) -> String;
 }

@@ -169,6 +169,8 @@ fn start_brainstorm_inner(
             pending_repair: None,
         }],
         updated_at: now.clone(),
+        request_ref: Some(input.request_identity.request_ref.clone()),
+        request_fingerprint: Some(input.request_identity.fingerprint.clone()),
     };
     let store = FileTransitionStore;
     store
