@@ -23,6 +23,8 @@ fn advance_after_submit_updates_phase_and_returns_next_result() {
             pending_repair: None,
         }],
         updated_at: "1".to_string(),
+        request_ref: None,
+        request_fingerprint: None,
     };
     apply_delivery_index(&mut status, &delivery);
     let store = MemoryStore::new(status).with_delivery(delivery);
@@ -84,6 +86,8 @@ fn advance_after_submit_rejects_a_stale_phase_event() {
             },
         ],
         updated_at: "1".to_string(),
+        request_ref: None,
+        request_fingerprint: None,
     };
     apply_delivery_index(&mut status, &delivery);
     let store = MemoryStore::new(status).with_delivery(delivery);
