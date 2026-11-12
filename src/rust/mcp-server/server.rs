@@ -296,12 +296,7 @@ fn call_tool(
         }
         "knowledgeBrainstormContext" => {
             let input = parse_args::<KnowledgeBrainstormContextInput>(request.arguments)?;
-            let project_root = input.project_root.clone();
-            action_result(knowledge_action(
-                &project_root,
-                "Knowledge Brainstorm context prepared.",
-                knowledge::brainstorm_context(input),
-            ))
+            action_result(knowledge_brainstorm_context_tool(input))
         }
         "knowledgeInspectChunk" => {
             let input = parse_args::<KnowledgeInspectChunkInput>(request.arguments)?;
@@ -380,9 +375,10 @@ fn init_project_tool(input: ProjectToolInput) -> LoomMcpActionResult {
         Ok(root) => root,
         Err(message) => return LoomMcpActionResult::invalid_project_root(message),
     };
-    match init_project_state(&normalized.display) {
+    let project_root = normalized.display.clone();
+    match state::with_lifecycle_lock(&project_root, || init_project_state(&project_root)) {
         Ok(result) => LoomMcpActionResult::Done(LoomMcpDoneResult {
-            project_root: normalized.display,
+            project_root,
             summary: "Loom project initialized.".to_string(),
             details: Some(json!({
                 "initialized": true,
@@ -391,7 +387,7 @@ fn init_project_tool(input: ProjectToolInput) -> LoomMcpActionResult {
             })),
             warnings: vec![],
         }),
-        Err(error) => state_failure(normalized.display, error.to_string()),
+        Err(error) => state_failure(project_root, error.to_string()),
     }
 }
 
@@ -400,12 +396,21 @@ fn status_tool(input: ProjectToolInput) -> LoomMcpActionResult {
         Ok(root) => root,
         Err(message) => return LoomMcpActionResult::invalid_project_root(message),
     };
+    let project_root = normalized.display.clone();
+    return match state::with_lifecycle_lock(&project_root, || status_tool_locked(&project_root)) {
+        Ok(result) => result,
+        Err(error) => state_failure(project_root, error.to_string()),
+    };
+}
+
+fn status_tool_locked(project_root: &str) -> Result<LoomMcpActionResult, state::store::StateError> {
+    state::recover_pending_transactions(project_root)?;
     let store = FileTransitionStore;
-    let status = match store.load_status(&normalized.display) {
+    let status = match store.load_status(project_root) {
         Ok(status) => status,
         Err(error) if error.code() == "STATE_NOT_INITIALIZED" => {
-            return LoomMcpActionResult::Failed(LoomMcpFailureResult {
-                project_root: normalized.display.clone(),
+            return Ok(LoomMcpActionResult::Failed(LoomMcpFailureResult {
+                project_root: project_root.to_string(),
                 error: LoomMcpFailure {
                     code: "STATE_NOT_INITIALIZED".to_string(),
                     message: error.message().to_string(),
@@ -414,11 +419,11 @@ fn status_tool(input: ProjectToolInput) -> LoomMcpActionResult {
                     route_action: None,
                     recovery_tool: Some("loom.initProject".to_string()),
                 },
-            });
+            }));
         }
         Err(error) => {
-            return LoomMcpActionResult::Failed(LoomMcpFailureResult {
-                project_root: normalized.display,
+            return Ok(LoomMcpActionResult::Failed(LoomMcpFailureResult {
+                project_root: project_root.to_string(),
                 error: LoomMcpFailure {
                     code: error.code().to_string(),
                     message: error.message().to_string(),
@@ -427,27 +432,27 @@ fn status_tool(input: ProjectToolInput) -> LoomMcpActionResult {
                     route_action: None,
                     recovery_tool: None,
                 },
-            });
+            }));
         }
     };
     let active_delivery = status
         .active_delivery_id
         .as_ref()
-        .map(|delivery_id| store.load_delivery_index(&normalized.display, delivery_id))
+        .map(|delivery_id| store.load_delivery_index(project_root, delivery_id))
         .transpose()
         .ok()
         .flatten();
     let active_operation = status
         .active_delivery_id
         .as_ref()
-        .map(|delivery_id| store.read_operation_lease(&normalized.display, delivery_id))
+        .map(|delivery_id| store.read_operation_lease(project_root, delivery_id))
         .transpose()
         .ok()
         .flatten()
         .flatten();
 
-    LoomMcpActionResult::Done(LoomMcpDoneResult {
-        project_root: normalized.display,
+    Ok(LoomMcpActionResult::Done(LoomMcpDoneResult {
+        project_root: project_root.to_string(),
         summary: "Loom project status read.".to_string(),
         details: Some(status_details(
             &status,
@@ -456,7 +461,7 @@ fn status_tool(input: ProjectToolInput) -> LoomMcpActionResult {
             &[],
         )),
         warnings: vec![],
-    })
+    }))
 }
 
 fn plan_tool(input: PlanToolInput) -> LoomMcpActionResult {
@@ -487,6 +492,18 @@ fn continue_tool(input: ProjectToolInput) -> LoomMcpActionResult {
         Ok(root) => root,
         Err(message) => return LoomMcpActionResult::invalid_project_root(message),
     };
+    if let Err(error) = state::recover_lifecycle_transaction(&normalized.display) {
+        return state_failure(normalized.display, error.to_string());
+    }
+    continue_tool_inner(ProjectToolInput {
+        project_root: normalized.display,
+    })
+}
+fn continue_tool_inner(input: ProjectToolInput) -> LoomMcpActionResult {
+    let normalized = match normalize_project_root(&input.project_root) {
+        Ok(root) => root,
+        Err(message) => return LoomMcpActionResult::invalid_project_root(message),
+    };
     if let Some(result) = execution::resume_unattached_vsefm(&normalized.display) {
         return result;
     }
@@ -498,20 +515,9 @@ fn continue_tool(input: ProjectToolInput) -> LoomMcpActionResult {
         project_root: normalized.display.clone(),
     }) {
         Ok(result) => result,
-        Err(error) => LoomMcpActionResult::Failed(LoomMcpFailureResult {
-            project_root: normalized.display,
-            error: LoomMcpFailure {
-                code: error.code().to_string(),
-                message: error.message().to_string(),
-                target_batch: None,
-                domain: Some("transition".to_string()),
-                route_action: None,
-                recovery_tool: None,
-            },
-        }),
+        Err(error) => transition_failure(normalized.display, &error),
     }
 }
-
 fn verify_tool(mut input: VsefmToolInput) -> LoomMcpActionResult {
     let normalized = match normalize_project_root(&input.project_root) {
         Ok(root) => root,
@@ -547,6 +553,10 @@ fn brainstorm_confirm_block_tool(input: BrainstormConfirmBlockInput) -> LoomMcpA
 }
 
 fn submit_file_tool(tool_name: &str, input: FileSubmitInput) -> LoomMcpActionResult {
+    submit_file_tool_locked(tool_name, input)
+}
+
+fn submit_file_tool_locked(tool_name: &str, input: FileSubmitInput) -> LoomMcpActionResult {
     let normalized = match normalize_project_root(&input.project_root) {
         Ok(root) => root,
         Err(message) => return LoomMcpActionResult::invalid_project_root(message),
@@ -894,7 +904,7 @@ where
 }
 
 fn action_result(result: LoomMcpActionResult) -> Result<CallToolResult, McpError> {
-    let value = serde_json::to_value(result).map_err(|error| {
+    let value = serde_json::to_value(normalize_lifecycle_busy(result)).map_err(|error| {
         McpError::internal_error(format!("failed to serialize action result: {error}"), None)
     })?;
     Ok(CallToolResult::structured(value))
@@ -912,6 +922,22 @@ fn json_resource(uri: &str, value: &impl serde::Serialize) -> Result<ReadResourc
 
 fn state_error(error: state::store::StateError) -> McpError {
     McpError::invalid_params(error.to_string(), None)
+}
+
+fn knowledge_brainstorm_context_tool(
+    mut input: KnowledgeBrainstormContextInput,
+) -> LoomMcpActionResult {
+    let normalized = match normalize_project_root(&input.project_root) {
+        Ok(root) => root,
+        Err(message) => return LoomMcpActionResult::invalid_project_root(message),
+    };
+    let project_root = normalized.display.clone();
+    input.project_root = project_root.clone();
+    knowledge_action(
+        &project_root,
+        "Knowledge Brainstorm context prepared.",
+        knowledge::brainstorm_context(input),
+    )
 }
 
 fn knowledge_action<T>(
@@ -952,15 +978,68 @@ fn knowledge_result(
 }
 
 fn state_failure(project_root: String, message: String) -> LoomMcpActionResult {
+    let busy = message.starts_with("state busy:") || message.contains("LIFECYCLE_COMMIT_BUSY");
     LoomMcpActionResult::Failed(LoomMcpFailureResult {
         project_root,
         error: LoomMcpFailure {
-            code: "STATE_ERROR".to_string(),
-            message,
+            code: if busy {
+                "LIFECYCLE_COMMIT_BUSY".to_string()
+            } else {
+                "STATE_ERROR".to_string()
+            },
+            message: if busy {
+                "Loom state is busy with a short lifecycle commit. Retry the same Loom operation after rereading status; do not rewrite the Agent artifact.".to_string()
+            } else {
+                message
+            },
             target_batch: None,
             domain: Some("project_lifecycle".to_string()),
-            route_action: None,
-            recovery_tool: None,
+            route_action: if busy {
+                Some("retry_short_state_operation".to_string())
+            } else {
+                None
+            },
+            recovery_tool: if busy {
+                Some("loom.status".to_string())
+            } else {
+                None
+            },
+        },
+    })
+}
+
+fn transition_failure(
+    project_root: String,
+    error: &delivery_core::LoomCoreError,
+) -> LoomMcpActionResult {
+    let busy = error.code() == "LIFECYCLE_COMMIT_BUSY"
+        || error.message().contains("LIFECYCLE_COMMIT_BUSY");
+    LoomMcpActionResult::Failed(LoomMcpFailureResult {
+        project_root,
+        error: LoomMcpFailure {
+            code: if busy {
+                "LIFECYCLE_COMMIT_BUSY"
+            } else {
+                error.code()
+            }
+            .to_string(),
+            message: if busy {
+                "Loom state is busy with a short lifecycle commit. Retry the same Loom operation after rereading status; do not rewrite the Agent artifact.".to_string()
+            } else {
+                error.message().to_string()
+            },
+            target_batch: None,
+            domain: Some("transition".to_string()),
+            route_action: if busy {
+                Some("retry_short_state_operation".to_string())
+            } else {
+                None
+            },
+            recovery_tool: if busy {
+                Some("loom.status".to_string())
+            } else {
+                None
+            },
         },
     })
 }
@@ -986,4 +1065,23 @@ pub async fn run_stdio_server() -> anyhow::Result<()> {
     let service = LoomMcpServer::from_env().serve(stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+fn normalize_lifecycle_busy(result: LoomMcpActionResult) -> LoomMcpActionResult {
+    let LoomMcpActionResult::Failed(mut failure) = result else {
+        return result;
+    };
+    let is_busy = failure.error.code == "LIFECYCLE_COMMIT_BUSY"
+        || failure.error.code == "STATE_ERROR"
+            && (failure.error.message.contains("state busy:")
+                || failure.error.message.contains("LIFECYCLE_COMMIT_BUSY"))
+        || failure.error.message.contains("LIFECYCLE_COMMIT_BUSY");
+    if !is_busy {
+        return LoomMcpActionResult::Failed(failure);
+    }
+    failure.error.code = "LIFECYCLE_COMMIT_BUSY".to_string();
+    failure.error.message = "Loom state is busy with a short lifecycle commit. Retry the same Loom operation after rereading status; do not rewrite the Agent artifact.".to_string();
+    failure.error.domain = Some("project_lifecycle".to_string());
+    failure.error.route_action = Some("retry_short_state_operation".to_string());
+    failure.error.recovery_tool = Some("loom.status".to_string());
+    LoomMcpActionResult::Failed(failure)
 }
