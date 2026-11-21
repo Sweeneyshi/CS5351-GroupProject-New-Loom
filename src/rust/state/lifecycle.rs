@@ -21,6 +21,7 @@ use crate::{
         delivery_index_file, lifecycle_dir, lifecycle_lock_file, lifecycle_transaction_file,
         operation_lease_file, plan_conflict_file, project_paths,
     },
+    request_index::RequestIndex,
     store::{
         ensure_dir, now_millis, now_string, path_exists, read_json, write_json_atomic, StateError,
         StateResult,
@@ -77,6 +78,8 @@ struct LifecycleTransaction {
     deliveries: Vec<DeliveryIndex>,
     conflicts: Vec<PlanConflictRecord>,
     leases: Vec<OperationLease>,
+    artifacts: Vec<PreparedArtifact>,
+    cleanup_root: Option<PathBuf>,
     created_at: String,
 }
 
@@ -104,16 +107,172 @@ pub struct LifecycleCommitResult {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedArtifact {
+    pub staged: PathBuf,
+    pub target: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedProject {
+    pub root: PathBuf,
+    pub cleanup_root: PathBuf,
+    committed: bool,
+}
+
+impl Drop for StagedProject {
+    fn drop(&mut self) {
+        if !self.committed && self.cleanup_root.exists() {
+            let _ = fs::remove_dir_all(&self.cleanup_root);
+        }
+    }
+}
+
+impl StagedProject {
+    pub fn cleanup_root(&self) -> PathBuf {
+        self.cleanup_root.clone()
+    }
+
+    pub fn into_commit_cleanup(mut self) -> PathBuf {
+        let cleanup_root = self.cleanup_root.clone();
+        self.committed = true;
+        cleanup_root
+    }
+}
+
+pub fn prepare_staged_project(
+    project_root: &Path,
+    transaction_id: &str,
+) -> StateResult<StagedProject> {
+    let cleanup_root = project_root.join(".loom").join("tmp").join(transaction_id);
+    let staged_root = cleanup_root.join("project");
+    ensure_dir(&staged_root)?;
+    let source_config = project_paths(&project_root.to_string_lossy())?.config_file;
+    let staged_config = staged_root.join(".loom").join("config.json");
+    ensure_dir(staged_config.parent().expect("config has parent"))?;
+    fs::copy(&source_config, &staged_config)?;
+    crate::initialize_staged_project(&staged_root.to_string_lossy())?;
+    Ok(StagedProject {
+        root: staged_root,
+        cleanup_root,
+        committed: false,
+    })
+}
+
+pub fn collect_prepared_artifacts(
+    staged_root: &Path,
+    project_root: &Path,
+) -> StateResult<Vec<PreparedArtifact>> {
+    let mut artifacts = Vec::new();
+    collect_prepared_artifacts_inner(staged_root, staged_root, project_root, &mut artifacts)?;
+    artifacts.sort_by(|left, right| left.target.cmp(&right.target));
+    Ok(artifacts)
+}
+
+fn collect_prepared_artifacts_inner(
+    root: &Path,
+    current: &Path,
+    project_root: &Path,
+    artifacts: &mut Vec<PreparedArtifact>,
+) -> StateResult<()> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_prepared_artifacts_inner(root, &path, project_root, artifacts)?;
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| {
+                StateError::StateCorrupted(format!(
+                    "staged artifact escaped root: {}",
+                    path.display()
+                ))
+            })?
+            .to_path_buf();
+        if relative == Path::new(".loom/config.json")
+            || relative == Path::new(".loom/status.json")
+            || !is_allowed_staged_artifact(&relative)
+        {
+            continue;
+        }
+        artifacts.push(PreparedArtifact {
+            staged: path,
+            target: project_root.join(&relative),
+        });
+    }
+    Ok(())
+}
+
+fn is_allowed_staged_artifact(relative: &Path) -> bool {
+    let mut components = relative.components();
+    if components
+        .next()
+        .and_then(|component| component.as_os_str().to_str())
+        != Some(".loom")
+    {
+        return false;
+    }
+    match components
+        .next()
+        .and_then(|component| component.as_os_str().to_str())
+    {
+        Some("deliveries") | Some("requests") | Some("metrics") | Some("verification") => true,
+        Some("refs") => {
+            components
+                .next()
+                .and_then(|component| component.as_os_str().to_str())
+                == Some("requests")
+        }
+        _ => false,
+    }
+}
+
+fn validate_prepared_artifact(root: &Path, artifact: &PreparedArtifact) -> StateResult<()> {
+    let relative = artifact.target.strip_prefix(root).map_err(|_| {
+        StateError::InvalidArgument(format!(
+            "prepared artifact target is outside the project root: {}",
+            artifact.target.display()
+        ))
+    })?;
+    if !is_allowed_staged_artifact(relative) {
+        return Err(StateError::InvalidArgument(format!(
+            "prepared artifact target is outside the lifecycle allowlist: {}",
+            relative.display()
+        )));
+    }
+    let staged_relative = artifact.staged.strip_prefix(root).map_err(|_| {
+        StateError::InvalidArgument(format!(
+            "prepared artifact staging path is outside the project root: {}",
+            artifact.staged.display()
+        ))
+    })?;
+    if !staged_relative
+        .components()
+        .next()
+        .and_then(|component| component.as_os_str().to_str())
+        .is_some_and(|component| component == ".loom")
+        || staged_relative
+            .components()
+            .nth(1)
+            .and_then(|component| component.as_os_str().to_str())
+            != Some("tmp")
+    {
+        return Err(StateError::InvalidArgument(format!(
+            "prepared artifact staging path is outside .loom/tmp: {}",
+            artifact.staged.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn commit_lifecycle(
     project_root: &str,
     commit: LifecycleCommit,
 ) -> StateResult<LifecycleCommitResult> {
-    let root = project_paths(project_root)?.root;
-    if lifecycle_lock_held_for(&root) {
-        return commit_lifecycle_locked(&root, commit);
-    }
-    let _guard = acquire_lifecycle_lock(&root)?;
-    commit_lifecycle_locked(&root, commit)
+    commit_lifecycle_with_artifacts(project_root, commit, Vec::new(), None)
 }
 
 /// Run a short state operation under the project OS lock. Long-running agent,
@@ -131,9 +290,28 @@ pub fn with_lifecycle_lock<T>(
     operation()
 }
 
-fn commit_lifecycle_locked(
+pub fn commit_lifecycle_with_artifacts(
+    project_root: &str,
+    commit: LifecycleCommit,
+    artifacts: Vec<PreparedArtifact>,
+    cleanup_root: Option<PathBuf>,
+) -> StateResult<LifecycleCommitResult> {
+    let root = project_paths(project_root)?.root;
+    for artifact in &artifacts {
+        validate_prepared_artifact(&root, artifact)?;
+    }
+    if lifecycle_lock_held_for(&root) {
+        return commit_lifecycle_with_artifacts_locked(&root, commit, artifacts, cleanup_root);
+    }
+    let _guard = acquire_lifecycle_lock(&root)?;
+    commit_lifecycle_with_artifacts_locked(&root, commit, artifacts, cleanup_root)
+}
+
+fn commit_lifecycle_with_artifacts_locked(
     root: &Path,
     commit: LifecycleCommit,
+    artifacts: Vec<PreparedArtifact>,
+    cleanup_root: Option<PathBuf>,
 ) -> StateResult<LifecycleCommitResult> {
     recover_pending_transactions_locked(&root)?;
     let mut status: ProjectStatus = read_json(&root.join(".loom/status.json"))?;
@@ -178,6 +356,8 @@ fn commit_lifecycle_locked(
         commit.deliveries,
         commit.conflicts,
         commit.leases,
+        artifacts,
+        cleanup_root,
     )
 }
 
@@ -270,7 +450,15 @@ fn mutate_active_delivery_locked<T>(
         )));
     }
     let value = mutate(&mut delivery, &mut status)?;
-    persist_locked(&root, status, vec![delivery], Vec::new(), Vec::new())?;
+    persist_locked(
+        &root,
+        status,
+        vec![delivery],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    )?;
     Ok(value)
 }
 
@@ -310,7 +498,15 @@ fn mutate_lifecycle_locked<T>(
     let store = FileTransitionStore;
     let mut status: ProjectStatus = read_json(&root.join(".loom/status.json"))?;
     let (value, deliveries, conflicts, leases) = mutate(&mut status, &store)?;
-    persist_locked(&root, status, deliveries, conflicts, leases)?;
+    persist_locked(
+        &root,
+        status,
+        deliveries,
+        conflicts,
+        leases,
+        Vec::new(),
+        None,
+    )?;
     Ok(value)
 }
 
@@ -401,7 +597,15 @@ fn recover_lifecycle_transaction_locked(root: &Path) -> StateResult<()> {
             apply_transaction(root, &transaction)?;
             crate::store::remove_file_if_exists(&file)
         }
-        std::cmp::Ordering::Greater => crate::store::remove_file_if_exists(&file),
+        std::cmp::Ordering::Greater => {
+            crate::store::remove_file_if_exists(&file)?;
+            if let Some(cleanup_root) = transaction.cleanup_root.as_ref() {
+                if cleanup_root.exists() {
+                    fs::remove_dir_all(cleanup_root)?;
+                }
+            }
+            Ok(())
+        }
         std::cmp::Ordering::Less => Err(StateError::StateCorrupted(format!(
             "lifecycle transaction {} has current revision {} below expected {}",
             transaction.transaction_id, status.revision, transaction.expected_revision
@@ -415,6 +619,8 @@ fn persist_locked(
     deliveries: Vec<DeliveryIndex>,
     mut conflicts: Vec<PlanConflictRecord>,
     leases: Vec<OperationLease>,
+    artifacts: Vec<PreparedArtifact>,
+    cleanup_root: Option<PathBuf>,
 ) -> StateResult<LifecycleCommitResult> {
     let expected_revision = status.revision;
     let target_revision = status.revision.saturating_add(1);
@@ -442,6 +648,8 @@ fn persist_locked(
         deliveries,
         conflicts,
         leases,
+        artifacts,
+        cleanup_root,
         created_at: now_string(),
     };
     write_json_atomic(&lifecycle_transaction_file(root), &transaction)?;
@@ -454,6 +662,7 @@ fn persist_locked(
 }
 
 fn apply_transaction(root: &Path, transaction: &LifecycleTransaction) -> StateResult<()> {
+    apply_artifacts(root, &transaction.artifacts)?;
     for delivery in &transaction.deliveries {
         write_json_atomic(&delivery_index_file(root, &delivery.delivery_id), delivery)?;
     }
@@ -464,6 +673,109 @@ fn apply_transaction(root: &Path, transaction: &LifecycleTransaction) -> StateRe
         write_json_atomic(&operation_lease_file(root, &lease.delivery_id), lease)?;
     }
     write_json_atomic(&root.join(".loom/status.json"), &transaction.project_status)?;
+    if let Some(cleanup_root) = transaction.cleanup_root.as_ref() {
+        if cleanup_root.exists() {
+            fs::remove_dir_all(cleanup_root)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_artifacts(root: &Path, artifacts: &[PreparedArtifact]) -> StateResult<()> {
+    let request_index_target = project_paths(&root.to_string_lossy())?.request_index_file;
+    for artifact in artifacts {
+        validate_prepared_artifact(root, artifact)?;
+        if let Some(parent) = artifact.target.parent() {
+            ensure_dir(parent)?;
+        }
+        if artifact.target == request_index_target {
+            merge_request_index_artifact(&artifact.staged, &artifact.target)?;
+        } else if artifact
+            .target
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")
+        {
+            merge_jsonl_artifact(&artifact.staged, &artifact.target)?;
+        } else if !artifact.staged.exists() && artifact.target.exists() {
+            continue;
+        } else if artifact.target.exists()
+            && artifact.staged.is_file()
+            && fs::read(&artifact.target).ok() == fs::read(&artifact.staged).ok()
+        {
+            fs::remove_file(&artifact.staged)?;
+        } else {
+            if artifact.target.exists() {
+                if artifact.target.is_dir() {
+                    fs::remove_dir_all(&artifact.target)?;
+                } else {
+                    fs::remove_file(&artifact.target)?;
+                }
+            }
+            fs::rename(&artifact.staged, &artifact.target)?;
+        }
+    }
+    Ok(())
+}
+
+fn merge_request_index_artifact(staged: &Path, target: &Path) -> StateResult<()> {
+    if !staged.exists() {
+        return if target.exists() {
+            Ok(())
+        } else {
+            Err(StateError::StateCorrupted(format!(
+                "staged request index is missing: {}",
+                staged.display()
+            )))
+        };
+    }
+    let staged_index: RequestIndex = read_json(staged)?;
+    let mut merged = if path_exists(target) {
+        read_json::<RequestIndex>(target)?
+    } else {
+        RequestIndex::empty()
+    };
+    for entry in staged_index.requests {
+        if let Some(existing) = merged
+            .requests
+            .iter_mut()
+            .find(|existing| existing.request_id == entry.request_id)
+        {
+            if existing.request_file != entry.request_file {
+                return Err(StateError::StateCorrupted(format!(
+                    "REQUEST_ID_COLLISION: {} maps to both {} and {}",
+                    entry.request_id, existing.request_file, entry.request_file
+                )));
+            }
+            *existing = entry;
+        } else {
+            merged.requests.push(entry);
+        }
+    }
+    merged
+        .requests
+        .sort_by(|left, right| left.request_id.cmp(&right.request_id));
+    write_json_atomic(target, &merged)?;
+    fs::remove_file(staged)?;
+    Ok(())
+}
+
+fn merge_jsonl_artifact(staged: &Path, target: &Path) -> StateResult<()> {
+    if !staged.exists() {
+        return Ok(());
+    }
+    let existing = fs::read_to_string(target).unwrap_or_default();
+    let mut lines = existing.lines().map(str::to_string).collect::<Vec<_>>();
+    let mut known = lines
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    for line in fs::read_to_string(staged)?.lines() {
+        if known.insert(line.to_string()) {
+            lines.push(line.to_string());
+        }
+    }
+    crate::store::write_text_atomic(target, &format!("{}\n", lines.join("\n")))?;
+    fs::remove_file(staged)?;
     Ok(())
 }
 
@@ -590,6 +902,8 @@ mod tests {
             deliveries: vec![],
             conflicts: vec![],
             leases: vec![],
+            artifacts: vec![],
+            cleanup_root: None,
             created_at: now_string(),
         };
         write_json_atomic(&lifecycle_transaction_file(&root), &transaction).unwrap();
@@ -600,5 +914,18 @@ mod tests {
         );
         assert!(!lifecycle_transaction_file(&root).exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn artifact_allowlist_rejects_project_and_private_loom_paths() {
+        assert!(is_allowed_staged_artifact(Path::new(
+            ".loom/deliveries/d/index.json"
+        )));
+        assert!(!is_allowed_staged_artifact(Path::new("src/main.rs")));
+        assert!(!is_allowed_staged_artifact(Path::new(".loom/status.json")));
+        assert!(!is_allowed_staged_artifact(Path::new(".loom/config.json")));
+        assert!(!is_allowed_staged_artifact(Path::new(
+            ".loom/agent-writable/result.json"
+        )));
     }
 }
