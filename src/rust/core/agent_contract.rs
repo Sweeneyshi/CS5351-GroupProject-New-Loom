@@ -525,7 +525,15 @@ pub fn derive_agent_field_policies(root: &Value) -> BTreeMap<String, AgentFieldP
     );
     derive_architecture_field_policies(root, &mut policies);
 
-    let task = root.get("task").unwrap_or(&Value::Null);
+    // TaskResult replacement requests expose the same task facts under
+    // `taskProjection`. Resolve that projection here so a repair request keeps
+    // the original evidence applicability instead of treating every optional
+    // evidence field as not applicable.
+    let task = root
+        .get("task")
+        .filter(|value| value.is_object())
+        .or_else(|| root.get("taskProjection"))
+        .unwrap_or(&Value::Null);
     let applicability = task_evidence_applicability_from_value(task);
     policies.insert(
         "frontendExperienceSelfCheck".to_string(),
@@ -811,7 +819,12 @@ fn mcp_owned_paths_for_artifact(artifact_kind: &str) -> &'static [&'static str] 
 
 fn domain_validation_paths_for_artifact(artifact_kind: &str) -> &'static [&'static str] {
     match artifact_kind {
-        "architecture_section_candidate" => &["content"],
+        // Architecture content is described by the same pseudo-schema that is
+        // exposed in outputContract.schemaProjection. Let the shared
+        // contract validator check its nested types before the architecture
+        // domain validator runs; delegating the whole content tree here made
+        // the agent-facing contract and submit-time errors disagree.
+        "architecture_section_candidate" => &[],
         "task_plan_candidate"
         | "task_result"
         | "task_result_repair"
@@ -906,6 +919,13 @@ fn merge_contract_nodes(base: &mut Value, supplement: &Value) {
         .is_some_and(|nullable| nullable)
     {
         base_object.insert("nullable".to_string(), Value::Bool(true));
+    }
+
+    // A manual `object` shape is intentionally open. The domain validator owns
+    // its semantic fields; merging a concrete result template into it would
+    // turn a valid structured variant into an unknown-field repair loop.
+    if base_object.get("open").and_then(Value::as_bool) == Some(true) {
+        return;
     }
 
     if let Some(supplement_properties) = supplement_object
@@ -1007,6 +1027,9 @@ fn validate_contract_node(
                 field_path: Some(path.to_string()),
             });
         }
+    }
+    if contract.get("open").and_then(Value::as_bool) == Some(true) {
+        return;
     }
     if is_domain_validation_path(path, domain_validation_paths) {
         return;
@@ -1282,6 +1305,14 @@ fn compact_manual_node(
                 description.trim(),
                 "object" | "string" | "boolean" | "number" | "array"
             ) {
+                if description.trim() == "object" {
+                    return add_policy(
+                        json!({"type": "object", "open": true, "required": required}),
+                        path,
+                        required,
+                        policies,
+                    );
+                }
                 return add_policy(
                     json!({"type": description.trim(), "required": required}),
                     path,

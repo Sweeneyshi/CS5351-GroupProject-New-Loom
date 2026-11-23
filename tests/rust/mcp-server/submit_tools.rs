@@ -2751,8 +2751,8 @@ fn architecture_coverage_submit_repairs_string_verification_hints() {
 
     assert_eq!(result["state"], "repairable_error", "{result:#}");
     assert!(result["issues"].as_array().unwrap().iter().any(|issue| {
-        issue["code"] == "ACCEPTANCE_MATRIX_INVALID"
-            && issue["fieldPath"] == "content.acceptanceMatrix[0].verificationHints[0]"
+        issue["code"] == "WRITE_CONTRACT_TYPE_INVALID"
+            && issue["fieldPath"] == "candidate.content.acceptanceMatrix.0.verificationHints.0"
     }));
 }
 
@@ -2777,16 +2777,16 @@ fn architecture_coverage_submit_repairs_schema_shape_before_assembly() {
     assert_eq!(result["state"], "repairable_error", "{result:#}");
     let issues = result["issues"].as_array().unwrap();
     assert!(issues.iter().any(|issue| {
-        issue["code"] == "DETAIL_COVERAGE_INVALID"
-            && issue["fieldPath"] == "content.detailCoverage[0].artifactRefs.modules[1]"
+        issue["code"] == "WRITE_CONTRACT_TYPE_INVALID"
+            && issue["fieldPath"] == "candidate.content.detailCoverage.0.artifactRefs.modules.1"
     }));
     assert!(issues.iter().any(|issue| {
-        issue["code"] == "ACCEPTANCE_MATRIX_INVALID"
-            && issue["fieldPath"] == "content.acceptanceMatrix[0].coverage[0].type"
+        issue["code"] == "WRITE_CONTRACT_TYPE_INVALID"
+            && issue["fieldPath"] == "candidate.content.acceptanceMatrix.0.coverage.0"
     }));
     assert!(issues.iter().any(|issue| {
-        issue["code"] == "COVERAGE_HANDOFF_INVALID"
-            && issue["fieldPath"] == "content.handoff.readyForTaskPlan"
+        issue["code"] == "WRITE_CONTRACT_TYPE_INVALID"
+            && issue["fieldPath"] == "candidate.content.handoff.readyForTaskPlan"
     }));
 }
 
@@ -12376,7 +12376,6 @@ fn architecture_section_candidate_json(fixture: &Fixture, request_ref: &str) -> 
             "modules": [{
                 "moduleId": "module.account-service",
                 "name": "account-service",
-                "summary": "Handles the current phase account workflow.",
                 "responsibility": "Owns account lifecycle behavior and its current-phase persistence boundary.",
                 "scopeRefs": [scope_id.clone()],
                 "acceptanceRefs": [acceptance_id.clone()]
