@@ -319,7 +319,7 @@ fn not_applicable_policy_rejects_agent_authored_values() {
 }
 
 #[test]
-fn architecture_content_is_validated_by_the_architecture_domain() {
+fn architecture_content_is_validated_by_the_shared_contract_before_domain_submit() {
     let mut output = json!({
         "artifactKind": "architecture_section_candidate",
         "schemaShape": {
@@ -342,16 +342,16 @@ fn architecture_content_is_validated_by_the_architecture_domain() {
     let accepted = validate_agent_write_contract(
         &output,
         "candidate",
-        &json!({"status": "ready", "content": {"sectionSpecificModel": {"owner": "architecture"}}}),
+        &json!({"status": "ready", "content": {"modules": []}}),
     );
     assert!(accepted.is_empty(), "{accepted:#?}");
 
     let rejected = validate_agent_write_contract(
         &output,
         "candidate",
-        &json!({"status": "ready", "content": {}, "unexpectedEnvelopeField": true}),
+        &json!({"status": "ready", "content": {"modules": true}}),
     );
-    assert_eq!(rejected[0].code, "WRITE_CONTRACT_FIELD_UNKNOWN");
+    assert_eq!(rejected[0].code, "WRITE_CONTRACT_TYPE_INVALID");
 }
 
 #[test]
@@ -425,6 +425,37 @@ fn applicability_uses_structured_contract_facts_without_api_keyword_matching() {
         policies["runtimeDeliveryEvidence"].applicability,
         AgentFieldApplicability::NotApplicable
     );
+}
+
+#[test]
+fn task_result_repair_reuses_original_task_projection_for_evidence_applicability() {
+    let policies = derive_agent_field_policies(&json!({
+        "requestType": "task_result_repair",
+        "taskProjection": {
+            "frontendExperienceRequirement": {
+                "uiSurfaceDecisionContractRef": "ui-contract"
+            },
+            "runtimeDeliveryRequirement": {"appliesToThisTask": true},
+            "architectureQualityRequirementRefs": ["arch-quality-1"],
+            "apiContractRequirementRefs": ["api-contract-1"],
+            "codeQualityRequirementRefs": ["code-quality-1"]
+        }
+    }));
+
+    for field in [
+        "frontendExperienceSelfCheck",
+        "frontendQualitySelfCheck",
+        "runtimeDeliveryEvidence",
+        "architectureQualityEvidence",
+        "apiContractEvidence",
+        "codeQualityEvidence",
+    ] {
+        assert_eq!(
+            policies[field].applicability,
+            AgentFieldApplicability::CurrentRequest,
+            "repair applicability must preserve {field}"
+        );
+    }
 }
 
 #[derive(Debug, Serialize)]
