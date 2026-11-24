@@ -34,6 +34,33 @@ pub struct VsefmVerificationResolveInput {
     pub decision: VsefmVerificationResolution,
 }
 
+fn verify_session_lifecycle_revision(project_root: &str, session: &Value) -> Result<(), String> {
+    let Some(delivery_id) = session.get("deliveryId").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(phase_id) = session.get("phaseId").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let current = FileTransitionStore
+        .load_status(project_root)
+        .map_err(|error| error.to_string())?;
+    if current.active_delivery_id.as_deref() != Some(delivery_id) {
+        return Err(format!(
+            "V-SEFM session belongs to delivery {delivery_id}, which is no longer active"
+        ));
+    }
+    let delivery = FileTransitionStore
+        .load_delivery_index(project_root, delivery_id)
+        .map_err(|error| error.to_string())?;
+    if delivery.active_phase_id != phase_id {
+        return Err(format!(
+            "V-SEFM session belongs to phase {phase_id}, while active phase is {}",
+            delivery.active_phase_id
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VsefmVerificationResolution {
@@ -380,6 +407,11 @@ fn persist_pending_gate(
     config: &VsefmConfig,
     trigger: &str,
 ) -> Result<(), String> {
+    if let (Some(delivery_id), Some(phase_id)) = (delivery_id, phase_id) {
+        if let Some(result) = stale_vsefm_context_result(project_root, delivery_id, phase_id) {
+            return Err(vsefm_failure_message(result));
+        }
+    }
     let record = VsefmRecord {
         schema_version: 1,
         delivery_id: delivery_id.map(str::to_string),
@@ -1020,10 +1052,13 @@ fn verification_prompt_path() -> Result<String, String> {
 
 pub fn resume_vsefm_route_action(
     project_root: &str,
-    _delivery_id: &str,
-    _phase_id: &str,
+    delivery_id: &str,
+    phase_id: &str,
     action: &RouteAction,
 ) -> LoomMcpActionResult {
+    if let Some(stale) = stale_vsefm_context_result(project_root, delivery_id, phase_id) {
+        return stale;
+    }
     let verification_id = action
         .details
         .as_ref()
@@ -1045,6 +1080,16 @@ pub fn resume_vsefm_route_action(
         Ok(session) => session,
         Err(error) => return failed(project_root, "VSEFM_SESSION_NOT_FOUND", error.to_string()),
     };
+    if session.get("deliveryId").and_then(Value::as_str) != Some(delivery_id)
+        || session.get("phaseId").and_then(Value::as_str) != Some(phase_id)
+    {
+        return failed(
+            project_root,
+            "VSEFM_SESSION_STALE",
+            "V-SEFM route action does not match its persisted delivery and phase context."
+                .to_string(),
+        );
+    }
     let status = session
         .get("status")
         .and_then(Value::as_str)
@@ -1074,6 +1119,29 @@ pub fn resume_vsefm_route_action(
             format!("cannot resume V-SEFM action in session state {status}"),
         ),
     }
+}
+
+fn stale_vsefm_context_result(
+    project_root: &str,
+    delivery_id: &str,
+    phase_id: &str,
+) -> Option<LoomMcpActionResult> {
+    let store = FileTransitionStore;
+    let status = store.load_status(project_root).ok()?;
+    let active_matches = status.active_delivery_id.as_deref() == Some(delivery_id)
+        && store
+            .load_delivery_index(project_root, delivery_id)
+            .ok()
+            .is_some_and(|delivery| delivery.active_phase_id == phase_id);
+    (!active_matches).then(|| {
+        failed(
+            project_root,
+            "VSEFM_SESSION_STALE",
+            format!(
+                "V-SEFM session belongs to {delivery_id}/{phase_id}, which is no longer the active Loom delivery phase."
+            ),
+        )
+    })
 }
 
 pub fn resume_unattached_vsefm(project_root: &str) -> Option<LoomMcpActionResult> {
@@ -1918,6 +1986,9 @@ pub fn accept_vsefm_verification_file<D: DomainDispatcher>(
             )
         }
     };
+    if let Err(error) = verify_session_lifecycle_revision(&input.project_root, &session) {
+        return failed(&input.project_root, "VSEFM_SESSION_STALE", error);
+    }
     if session.get("status").and_then(Value::as_str) != Some("awaiting_agent") {
         return failed(
             &input.project_root,
@@ -2489,6 +2560,9 @@ where
             )
         }
     };
+    if let Err(error) = verify_session_lifecycle_revision(&input.project_root, &session) {
+        return failed(&input.project_root, "VSEFM_SESSION_STALE", error);
+    }
     let status = session
         .get("status")
         .and_then(Value::as_str)
@@ -4190,6 +4264,9 @@ pub fn accept_vsefm_repair_file<D: DomainDispatcher>(
         Ok(session) => session,
         Err(error) => return failed(&input.project_root, "VSEFM_SESSION_NOT_FOUND", error),
     };
+    if let Err(error) = verify_session_lifecycle_revision(&input.project_root, &session) {
+        return failed(&input.project_root, "VSEFM_SESSION_STALE", error);
+    }
     if session.get("status").and_then(Value::as_str) != Some("repairing")
         || session.get("repairId").and_then(Value::as_str) != Some(authorized.request_id.as_str())
     {
@@ -4359,6 +4436,9 @@ fn persist_vsefm_gate(
     let LoomMcpActionResult::UserGate(gate) = gate else {
         return Ok(());
     };
+    if let Some(result) = stale_vsefm_context_result(project_root, delivery_id, phase_id) {
+        return Err(vsefm_failure_message(result));
+    }
     let store = FileTransitionStore;
     let mut status = store
         .load_status(project_root)
@@ -4399,6 +4479,9 @@ fn persist_vsefm_verification_action(
     request_ref: &str,
     trigger: &str,
 ) -> Result<(), String> {
+    if let Some(result) = stale_vsefm_context_result(project_root, delivery_id, phase_id) {
+        return Err(vsefm_failure_message(result));
+    }
     let store = FileTransitionStore;
     let mut status = store
         .load_status(project_root)
@@ -4439,6 +4522,9 @@ fn persist_vsefm_repair_action(
     repair_id: &str,
     request_ref: &str,
 ) -> Result<(), String> {
+    if let Some(result) = stale_vsefm_context_result(project_root, delivery_id, phase_id) {
+        return Err(vsefm_failure_message(result));
+    }
     let store = FileTransitionStore;
     let mut status = store
         .load_status(project_root)
@@ -4481,6 +4567,9 @@ fn persist_vsefm_manual_review_gate(
     verification_id: &str,
     result_ref: &str,
 ) -> Result<(), String> {
+    if let Some(result) = stale_vsefm_context_result(project_root, delivery_id, phase_id) {
+        return Err(vsefm_failure_message(result));
+    }
     let store = FileTransitionStore;
     let mut status = store
         .load_status(project_root)
@@ -4521,6 +4610,13 @@ fn persist_vsefm_manual_review_gate(
     store
         .save_status(project_root, &status)
         .map_err(|error| error.to_string())
+}
+
+fn vsefm_failure_message(result: LoomMcpActionResult) -> String {
+    match result {
+        LoomMcpActionResult::Failed(failure) => failure.error.message,
+        _ => "V-SEFM session is no longer active.".to_string(),
+    }
 }
 
 fn load_config() -> Result<VsefmConfig, String> {
