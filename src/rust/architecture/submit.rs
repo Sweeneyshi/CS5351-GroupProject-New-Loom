@@ -542,8 +542,11 @@ where
         }
     }
     delivery.updated_at = state::store::now_string();
+    let mut status = store
+        .load_status(&input.project_root)
+        .map_err(to_state_error)?;
     store
-        .save_delivery_index(&input.project_root, &delivery)
+        .commit_delivery_state(&input.project_root, &delivery, &mut status)
         .map_err(to_state_error)?;
 
     let engine = TransitionEngine {
@@ -5990,7 +5993,7 @@ fn issue(code: &str, field_path: &str, message: &str) -> delivery_core::RepairIs
 }
 
 fn to_state_error(error: delivery_core::LoomCoreError) -> state::store::StateError {
-    state::store::StateError::StateCorrupted(error.to_string())
+    state::store::from_core_error(error)
 }
 
 fn field_value(
