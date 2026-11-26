@@ -3,6 +3,7 @@ mod field_projection;
 pub mod lifecycle;
 pub mod lifecycle_store;
 pub mod paths;
+pub mod plan_conflict;
 pub mod project;
 pub mod read_audit;
 pub mod request_index;
@@ -13,6 +14,7 @@ pub mod write_targets;
 
 pub use lifecycle::*;
 pub use lifecycle_store::ensure_active_delivery;
+pub use plan_conflict::*;
 pub use project::{
     initialize_project, initialize_staged_project, project_root_for_project_id, read_project_config,
 };
