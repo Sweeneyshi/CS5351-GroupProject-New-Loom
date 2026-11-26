@@ -15,10 +15,11 @@ members = [
   "deploy",
   "verification",
   "algorithm-client",
+  "release-tests",
 ]
 
 [workspace.package]
-version = "0.2.8"
+version = "0.2.9"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/valkor-ai/loom"
