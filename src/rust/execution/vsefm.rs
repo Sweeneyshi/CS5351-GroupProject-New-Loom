@@ -3,11 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use delivery_core::{
-    apply_delivery_index, current_phase, loom_home, loom_runtime_home, DomainDispatcher,
-    FileSubmitInput, LoomMcpActionResult, LoomMcpAutoRunnableResult, LoomMcpDoneResult,
-    LoomMcpFailure, LoomMcpFailureResult, LoomMcpRepairableErrorResult, LoomMcpUserGateResult,
-    ProjectStatus, RouteAction, RouteActionKind, TransitionEngine, TransitionStore,
-    VsefmVerificationNext,
+    current_phase, loom_home, loom_runtime_home, DomainDispatcher, FileSubmitInput,
+    LoomMcpActionResult, LoomMcpAutoRunnableResult, LoomMcpDoneResult, LoomMcpFailure,
+    LoomMcpFailureResult, LoomMcpRepairableErrorResult, LoomMcpUserGateResult, ProjectStatus,
+    RouteAction, RouteActionKind, TransitionEngine, TransitionStore, VsefmVerificationNext,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -429,7 +428,6 @@ fn persist_pending_gate(
         created_at: state::store::now_string(),
         updated_at: state::store::now_string(),
     };
-    write_record(project_root, &record)?;
     if let (Some(delivery_id), Some(phase_id)) = (delivery_id, phase_id) {
         let store = FileTransitionStore;
         let mut status = store
@@ -446,13 +444,10 @@ fn persist_pending_gate(
         phase.next_action = Some(action.clone());
         delivery.updated_at = state::store::now_string();
         store
-            .save_delivery_index(project_root, &delivery)
-            .map_err(|error| error.to_string())?;
-        apply_delivery_index(&mut status, &delivery);
-        store
-            .save_status(project_root, &status)
+            .commit_delivery_state(project_root, &delivery, &mut status)
             .map_err(|error| error.to_string())?;
     }
+    write_record(project_root, &record)?;
     Ok(())
 }
 
@@ -561,15 +556,14 @@ where
         created_at: now.clone(),
         updated_at: now,
     };
-    if let Err(message) = write_record(project_root, &record) {
-        return failed(project_root, "VSEFM_STATE_WRITE_FAILED", message);
-    }
-
     let Some((delivery_id, phase_id, resume_action)) = delivery_id
         .zip(phase_id)
         .zip(resume_action)
         .map(|((d, p), a)| (d, p, a))
     else {
+        if let Err(message) = write_record(project_root, &record) {
+            return failed(project_root, "VSEFM_STATE_WRITE_FAILED", message);
+        }
         return LoomMcpActionResult::Done(LoomMcpDoneResult {
             project_root: project_root.to_string(),
             summary: "V-SEFM verification choice recorded.".to_string(),
@@ -613,12 +607,11 @@ where
         delivery.status = delivery_core::DeliveryLifecycleStatus::Executing;
     }
     delivery.updated_at = state::store::now_string();
-    if let Err(error) = store.save_delivery_index(project_root, &delivery) {
+    if let Err(error) = store.commit_delivery_state(project_root, &delivery, &mut status) {
         return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error.to_string());
     }
-    apply_delivery_index(&mut status, &delivery);
-    if let Err(error) = store.save_status(project_root, &status) {
-        return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error.to_string());
+    if let Err(message) = write_record(project_root, &record) {
+        return failed(project_root, "VSEFM_STATE_WRITE_FAILED", message);
     }
     if resume_action.kind == RouteActionKind::Done {
         return LoomMcpActionResult::Done(LoomMcpDoneResult {
@@ -892,9 +885,6 @@ fn start_local_verification(
             }
         }
     }
-    if let Err(error) = state::store::write_json_atomic(&session_dir.join("state.json"), &session) {
-        return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error.to_string());
-    }
     let now = state::store::now_string();
     if let Err(error) = write_record(
         project_root,
@@ -919,7 +909,7 @@ fn start_local_verification(
         return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error);
     }
     if let (Some(delivery_id), Some(phase_id)) = (effective_delivery_id.as_deref(), phase_id) {
-        if let Err(error) = persist_vsefm_verification_action(
+        match persist_vsefm_verification_action(
             project_root,
             delivery_id,
             phase_id,
@@ -927,8 +917,12 @@ fn start_local_verification(
             &stored.request_ref,
             &trigger,
         ) {
-            return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error);
+            Ok(_) => (),
+            Err(error) => return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error),
         }
+    }
+    if let Err(error) = state::store::write_json_atomic(&session_dir.join("state.json"), &session) {
+        return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error.to_string());
     }
     let inspected = match state::inspect_request(delivery_core::InspectRequestInput {
         project_root: project_root.to_string(),
@@ -3420,11 +3414,7 @@ where
         delivery_core::DeliveryLifecycleStatus::Executing
     };
     delivery.updated_at = state::store::now_string();
-    if let Err(error) = store.save_delivery_index(project_root, &delivery) {
-        return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error.to_string());
-    }
-    apply_delivery_index(&mut project_status, &delivery);
-    if let Err(error) = store.save_status(project_root, &project_status) {
+    if let Err(error) = store.commit_delivery_state(project_root, &delivery, &mut project_status) {
         return failed(project_root, "VSEFM_STATE_WRITE_FAILED", error.to_string());
     }
     if resume_action.kind == RouteActionKind::Done {
@@ -4463,11 +4453,7 @@ fn persist_vsefm_gate(
     });
     delivery.updated_at = state::store::now_string();
     store
-        .save_delivery_index(project_root, &delivery)
-        .map_err(|error| error.to_string())?;
-    apply_delivery_index(&mut status, &delivery);
-    store
-        .save_status(project_root, &status)
+        .commit_delivery_state(project_root, &delivery, &mut status)
         .map_err(|error| error.to_string())
 }
 
@@ -4478,7 +4464,7 @@ fn persist_vsefm_verification_action(
     verification_id: &str,
     request_ref: &str,
     trigger: &str,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     if let Some(result) = stale_vsefm_context_result(project_root, delivery_id, phase_id) {
         return Err(vsefm_failure_message(result));
     }
@@ -4506,11 +4492,11 @@ fn persist_vsefm_verification_action(
     });
     delivery.updated_at = state::store::now_string();
     store
-        .save_delivery_index(project_root, &delivery)
+        .commit_delivery_state(project_root, &delivery, &mut status)
         .map_err(|error| error.to_string())?;
-    apply_delivery_index(&mut status, &delivery);
     store
-        .save_status(project_root, &status)
+        .load_status(project_root)
+        .map(|committed| committed.revision)
         .map_err(|error| error.to_string())
 }
 
@@ -4552,11 +4538,7 @@ fn persist_vsefm_repair_action(
     });
     delivery.updated_at = state::store::now_string();
     store
-        .save_delivery_index(project_root, &delivery)
-        .map_err(|error| error.to_string())?;
-    apply_delivery_index(&mut status, &delivery);
-    store
-        .save_status(project_root, &status)
+        .commit_delivery_state(project_root, &delivery, &mut status)
         .map_err(|error| error.to_string())
 }
 
@@ -4604,11 +4586,7 @@ fn persist_vsefm_manual_review_gate(
     });
     delivery.updated_at = state::store::now_string();
     store
-        .save_delivery_index(project_root, &delivery)
-        .map_err(|error| error.to_string())?;
-    apply_delivery_index(&mut status, &delivery);
-    store
-        .save_status(project_root, &status)
+        .commit_delivery_state(project_root, &delivery, &mut status)
         .map_err(|error| error.to_string())
 }
 
